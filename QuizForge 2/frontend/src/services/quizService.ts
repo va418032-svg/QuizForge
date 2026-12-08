@@ -1,0 +1,14 @@
+import{request}from'./apiClient';
+import*as c from'./contract';
+const post=(body?:object):RequestInit=>({method:'POST',body:body&&JSON.stringify(body)});
+let demoUserId: number | undefined;
+const getDemoUserId=async()=>{if(demoUserId!==undefined)return demoUserId;const user=await request<{id:number}>('/demo/user');demoUserId=user.id;return demoUserId};
+export const getCatalog=async()=>{const[a,b]=await Promise.all([request('/categories'),request('/quizzes')]);const categories=c.toCategories(a);return{categories,quizzes:c.toQuizzes(b,categories)}};
+export const getQuiz=async(id:string)=>c.toQuiz(await request('/quizzes/'+encodeURIComponent(id)));
+export const startAttempt=async(quizId:string)=>c.toAttemptId(await request(`/attempts?user_id=${await getDemoUserId()}&quiz_id=${encodeURIComponent(quizId)}`,post()));
+export const nextQuestion=async(a:string)=>c.toQuestion(await request(`/attempts/${a}/next`));
+export const sendAnswer=async(a:string,question_id:string|number,option_id:string|number)=>c.toFeedback(await request(`/attempts/${a}/answer`,post({question_id,option_id})),option_id);
+export const completeAttempt=(a:string)=>request(`/attempts/${a}/complete`,post());
+export const getProgress=async()=>request(`/users/${await getDemoUserId()}/progress`);
+export const getHistory=async()=>request(`/users/${await getDemoUserId()}/adaptation-history`);
+export const resetAdaptation=async()=>request(`/users/${await getDemoUserId()}/adaptation/reset`,post());
