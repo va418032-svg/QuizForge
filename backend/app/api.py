@@ -49,25 +49,34 @@ def create_user(payload: UserCreate, db: Session = Depends(get_db)):
 def list_categories(db: Session = Depends(get_db)):
     return db.scalars(select(Category).order_by(Category.name)).all()
 
+def _quiz_summary(quiz: Quiz):
+    levels = [question.difficulty for question in quiz.questions if question.difficulty]
+    return {
+        "id": quiz.id, "title": quiz.title, "description": quiz.description,
+        "category_id": quiz.category_id,
+        "category_name": quiz.category.name if quiz.category else None,
+        "question_count": len(quiz.questions),
+        "difficulty": round(sum(levels) / len(levels), 1) if levels else None,
+    }
+
 @router.get("/quizzes", tags=["Catalog"])
 def list_quizzes(category_id: int | None = None, db: Session = Depends(get_db)):
-    stmt = select(Quiz).where(Quiz.is_published.is_(True)).order_by(Quiz.id)
+    stmt = (select(Quiz).where(Quiz.is_published.is_(True))
+            .options(selectinload(Quiz.questions), selectinload(Quiz.category))
+            .order_by(Quiz.id))
     if category_id is not None:
         stmt = stmt.where(Quiz.category_id == category_id)
-    return db.scalars(stmt).all()
+    return [_quiz_summary(quiz) for quiz in db.scalars(stmt).all()]
 
 @router.get("/quizzes/{quiz_id}", tags=["Catalog"])
 def quiz_details(quiz_id: int, db: Session = Depends(get_db)):
     quiz = db.scalar(select(Quiz).where(Quiz.id == quiz_id).options(
-        selectinload(Quiz.questions).selectinload(Question.options)
+        selectinload(Quiz.questions).selectinload(Question.options),
+        selectinload(Quiz.category),
     ))
     if not quiz or not quiz.is_published:
         raise HTTPException(404, "Quiz not found")
-    return {
-        "id": quiz.id, "title": quiz.title, "description": quiz.description,
-        "category_id": quiz.category_id,
-        "question_count": len(quiz.questions),
-    }
+    return _quiz_summary(quiz)
 
 @router.post("/attempts", tags=["Attempts"])
 def start_attempt(user_id: int, quiz_id: int, db: Session = Depends(get_db)):
@@ -186,15 +195,19 @@ def user_progress(user_id: int, db: Session = Depends(get_db)):
 def adaptation_history(user_id: int, db: Session = Depends(get_db)):
     if not db.get(User, user_id):
         raise HTTPException(404, "User not found")
-    events = db.scalars(select(AdaptationEvent).where(
-        AdaptationEvent.user_id == user_id
-    ).order_by(AdaptationEvent.created_at.desc(), AdaptationEvent.id.desc())).all()
+    rows = db.execute(
+        select(AdaptationEvent, Category.name)
+        .join(Category, Category.id == AdaptationEvent.category_id)
+        .where(AdaptationEvent.user_id == user_id)
+        .order_by(AdaptationEvent.created_at.desc(), AdaptationEvent.id.desc())
+    ).all()
     return [{
-        "id": e.id, "category_id": e.category_id, "answer_id": e.answer_id,
-        "old_score": e.old_score, "new_score": e.new_score,
-        "old_difficulty": e.old_difficulty, "new_difficulty": e.new_difficulty,
-        "reason": e.reason, "created_at": e.created_at.isoformat(),
-    } for e in events]
+        "id": event.id, "category_id": event.category_id, "category_name": category_name,
+        "answer_id": event.answer_id,
+        "old_score": event.old_score, "new_score": event.new_score,
+        "old_difficulty": event.old_difficulty, "new_difficulty": event.new_difficulty,
+        "reason": event.reason, "created_at": event.created_at.isoformat(),
+    } for event, category_name in rows]
 
 @router.post("/users/{user_id}/adaptation/reset", tags=["Adaptation"])
 def reset_adaptation(user_id: int, db: Session = Depends(get_db)):

@@ -105,9 +105,8 @@ def update_adaptation(
         progress.current_difficulty = old_difficulty
 
     reason = (
-        f"{'Correct' if answer.is_correct else 'Incorrect'} answer; "
-        f"knowledge score {old_score:.1f} -> "
-        f"{progress.knowledge_score:.1f}"
+        f"{'Правильный' if answer.is_correct else 'Неверный'} ответ; "
+        f"score {old_score:.1f} → {progress.knowledge_score:.1f}"
     )
 
     db.add(AdaptationEvent(

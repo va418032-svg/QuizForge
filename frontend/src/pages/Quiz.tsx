@@ -17,7 +17,7 @@ function QuizImage({src}:{src:string}) {
 }
 
 function Run({ quiz }: { quiz: Quiz }) {
-  const { run, busy, error, left, answer, next, restart } = useQuiz(quiz);
+  const { run, busy, error, answer, next, restart } = useQuiz(quiz);
 
   const q = run?.q ?? null;
   const fb = run?.fb ?? null;
@@ -100,15 +100,6 @@ function Run({ quiz }: { quiz: Quiz }) {
             <p className="mt-4 text-sm text-slate-400">
               Выбери один правильный вариант ответа
             </p>
-          </div>
-
-          <div className="flex items-center justify-between rounded-2xl border border-violet-400/15 bg-[#211a30] px-5 py-4">
-            <span className="text-sm text-slate-300">
-              Время на ответ
-            </span>
-            <span className={`text-lg font-bold tabular-nums ${left <= 10 ? 'text-rose-400' : 'text-violet-300'}`}>
-              {left ? `${left} сек.` : 'Время вышло'}
-            </span>
           </div>
 
           <div className="space-y-3">

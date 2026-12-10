@@ -27,7 +27,6 @@ export function useQuiz(quiz:Quiz){
 
   const[busy,setBusy]=useState(false);
   const[error,setError]=useState('');
-  const[left,setLeft]=useState(30);
 
   const save=(r:Run)=>{
     localStorage.setItem(key,JSON.stringify(r));
@@ -59,14 +58,6 @@ export function useQuiz(quiz:Quiz){
     if(!run)start();
   },[]);
 
-  useEffect(()=>{
-    setLeft(30);
-    const t=setInterval(()=>{
-      setLeft(n=>Math.max(0,n-1));
-    },1000);
-    return()=>clearInterval(t);
-  },[run?.q?.id]);
-
   const answer=(option:string|number)=>act(async()=>{
     if(!run?.q||run.fb)return;
     const fb=await api.sendAnswer(
@@ -86,7 +77,7 @@ export function useQuiz(quiz:Quiz){
 
   const finish=async(r:Run)=>{
     const server=await api.completeAttempt(r.attempt);
-    const id=r.attempt;
+    const id=`${r.attempt}-${Date.now()}`;
 
     set(s=>({
       ...s,
@@ -124,5 +115,5 @@ export function useQuiz(quiz:Quiz){
     start();
   };
 
-  return{run,busy,error,left,answer,next,restart};
+  return{run,busy,error,answer,next,restart};
 }
