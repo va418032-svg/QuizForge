@@ -266,6 +266,9 @@ def refresh_topics(db: Session):
     # created by older versions where generated drafts were published at once.
     draft_ids = select(QuizEditorial.quiz_id).where(QuizEditorial.status != "ready")
     db.execute(update(Quiz).where(Quiz.id.in_(draft_ids)).values(is_published=False))
+    # Release the SQLite write lock before slow external HTTP calls below.
+    # Otherwise a concurrent /topics request can fail with "database is locked".
+    db.commit()
     results = []
     for slug, title, category_name, query, wiki_url in TOPICS:
         try:

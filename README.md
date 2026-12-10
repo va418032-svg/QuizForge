@@ -4,6 +4,44 @@
 
 Проект состоит из React/Vite frontend и FastAPI/SQLAlchemy backend. По умолчанию используется SQLite, поэтому для локального запуска не нужны платные API, ключи или Docker.
 
+## Скриншоты
+
+Снимки сделаны с локального запуска на тестовых данных. Полноразмерные файлы лежат в [`docs/screenshots`](docs/screenshots).
+
+**Популярные темы и live-индекс Hacker News**
+
+[![Популярные темы](docs/screenshots/01-factory-topics.png)](docs/screenshots/01-factory-topics.png)
+
+**Выбранная тема, источники и созданные пять опросников**
+
+[![Тема и источники](docs/screenshots/02-topic-sources.png)](docs/screenshots/02-topic-sources.png)
+
+[![Пять созданных опросников](docs/screenshots/03-generated-quizzes.png)](docs/screenshots/03-generated-quizzes.png)
+
+**Редактор: статус готовности и изображение вопроса**
+
+[![Редактор вопроса](docs/screenshots/04-editor-question.png)](docs/screenshots/04-editor-question.png)
+
+**Редактор: варианты ответа и привязанные источники**
+
+[![Источники вопроса](docs/screenshots/05-editor-sources.png)](docs/screenshots/05-editor-sources.png)
+
+**Прохождение: вопрос с изображением и проверка ответа**
+
+[![Вопрос с изображением](docs/screenshots/06-quiz-image.png)](docs/screenshots/06-quiz-image.png)
+
+**Результат попытки**
+
+[![Результат](docs/screenshots/07-result.png)](docs/screenshots/07-result.png)
+
+**Каталог опубликованных опросников**
+
+[![Каталог](docs/screenshots/08-catalog.png)](docs/screenshots/08-catalog.png)
+
+**Адаптация: score, сложность и история изменений**
+
+[![Адаптация](docs/screenshots/09-adaptation.png)](docs/screenshots/09-adaptation.png)
+
 ## Быстрый запуск
 
 Требуется Python 3.11+ и Node.js 18+.
