@@ -1,7 +1,32 @@
-import{useCallback,useEffect,useState}from'react';
-export function useAsync<T>(fn:()=>Promise<T>){
-  const[s,set]=useState<{data?:T;error?:string;loading:boolean}>({loading:true});
-  const reload=useCallback(()=>{set({loading:true});fn().then(data=>set({data,loading:false}),e=>set({error:e.message,loading:false}))},[fn]);
-  useEffect(reload,[reload]);
-  return{...s,reload};
+import { useCallback, useEffect, useState } from 'react';
+
+interface AsyncState<T> {
+  data?: T;
+  error?: string;
+  loading: boolean;
+}
+
+export function useAsync<T>(fn: () => Promise<T>) {
+  const [state, setState] = useState<AsyncState<T>>({ loading: true });
+
+  const reload = useCallback(() => {
+    setState({ loading: true });
+    fn().then(
+      (data) => setState({ data, loading: false }),
+      (error: unknown) =>
+        setState({
+          error:
+            error instanceof Error
+              ? error.message
+              : 'Не удалось загрузить данные.',
+          loading: false,
+        })
+    );
+  }, [fn]);
+
+  useEffect(() => {
+    reload();
+  }, [reload]);
+
+  return { ...state, reload };
 }

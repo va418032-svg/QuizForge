@@ -1,430 +1,658 @@
-"""Editorial factory API: public-source discovery, deterministic quiz generation and review."""
-from datetime import datetime, timezone
-from urllib.request import Request, urlopen
-from urllib.parse import quote
+"""Editorial factory API: live popularity, deterministic quiz generation and review."""
+
+from __future__ import annotations
+
 import json
-import re
+import random
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.db.session import get_db
+from app.data.facts import CATEGORY_META, FACT_BANK
+from app.data.images import IMAGE_RIDDLES, attribution, media_page, media_url
 from app.models.models import Category, Quiz, Question, AnswerOption
-from app.models.factory import FactoryTopic, FactorySource, QuizEditorial, QuestionEditorial, QuestionSource
-from app.services.quiz_service import seed_demo_data
+from app.models.factory import (
+    FactoryTopic,
+    FactorySource,
+    QuizEditorial,
+    QuestionEditorial,
+    QuestionSource,
+)
 
 router = APIRouter(prefix="/api/factory", tags=["Quiz factory"])
 
-TOPICS = [
-    ("artificial-intelligence", "Искусственный интеллект", "Artificial Intelligence", "artificial intelligence", "https://ru.wikipedia.org/wiki/Искусственный_интеллект"),
-    ("space", "Космос и Вселенная", "Space", "space NASA", "https://ru.wikipedia.org/wiki/Космос"),
-    ("cinema", "Кино и мультфильмы", "Cinema", "movies cinema", "https://ru.wikipedia.org/wiki/Кинематограф"),
-    ("psychology", "Психология и мозг", "Psychology", "psychology brain", "https://ru.wikipedia.org/wiki/Психология"),
-    ("history", "Тайны истории", "History Mysteries", "archaeology history", "https://ru.wikipedia.org/wiki/История"),
+QUIZ_FORMATS = [
+    {
+        "label": "Разминка · базовые факты",
+        "group": "warmup",
+        "mechanic": "choice",
+        "time_limit_seconds": 0,
+        "note": "Пять базовых фактов с выбором ответа. Каждый вопрос опирается на отдельную статью Wikipedia и цитату.",
+    },
+    {
+        "label": "Угадай по изображению",
+        "group": "image",
+        "mechanic": "image_guess",
+        "time_limit_seconds": 0,
+        "note": "Пять разных изображений Wikimedia Commons. У каждого вопроса своя статья, страница файла, автор и лицензия.",
+    },
+    {
+        "label": "Экспертный раунд",
+        "group": "expert",
+        "mechanic": "choice",
+        "time_limit_seconds": 0,
+        "note": "Пять более сложных фактов с выбором ответа. Набор не пересекается с разминкой и другими форматами.",
+    },
+    {
+        "label": "Факт-чек: верно или неверно",
+        "group": "factcheck",
+        "mechanic": "true_false",
+        "time_limit_seconds": 0,
+        "note": "Отдельная механика: нужно оценить утверждение как верное или неверное.",
+    },
+    {
+        "label": "Блиц · пять вопросов",
+        "group": "blitz",
+        "mechanic": "blitz",
+        "time_limit_seconds": 20,
+        "note": "Пять вопросов с ограничением 20 секунд на ответ. Таймер работает в плеере.",
+    },
 ]
 
-# Five genuinely visual questions per topic. Every image is stored on Wikimedia
-# Commons and has its own file page, so the editor can verify both the depicted
-# object and the media licence. The first option is correct; the player UI
-# shuffles options before rendering.
-IMAGE_RIDDLES = {
-    "artificial-intelligence": [
-        {
-            "subject": "Гуманоидный робот ASIMO", "file": "ASIMO.jpg",
-            "reference_title": "ASIMO", "reference_url": "https://ru.wikipedia.org/wiki/ASIMO",
-            "prompt": "Что изображено на фотографии?",
-            "explanation": "На фото — гуманоидный робот ASIMO, созданный компанией Honda.",
-            "options": ["Человекоподобный робот", "Квадрокоптер", "Промышленный 3D-принтер", "Серверная стойка"],
-        },
-        {
-            "subject": "Схема нейронной сети", "file": "Artificial neural network.svg",
-            "reference_title": "Нейронная сеть", "reference_url": "https://ru.wikipedia.org/wiki/Нейронная_сеть",
-            "prompt": "Какая схема изображена на картинке?",
-            "explanation": "На схеме — искусственная нейронная сеть из связанных узлов-нейронов.",
-            "options": ["Нейронная сеть", "Блок-схема алгоритма", "Схема реляционной базы данных", "Электрическая цепь"],
-        },
-        {
-            "subject": "Процессор крупным планом", "file": "HP-HP9000-PARISC-PA7300LC-CPU-Chip 01.jpg",
-            "reference_title": "Центральный процессор", "reference_url": "https://ru.wikipedia.org/wiki/Центральный_процессор",
-            "prompt": "Что изображено на фотографии?",
-            "explanation": "На фото — процессор HP PA-7300LC крупным планом.",
-            "options": ["Процессор", "Модуль оперативной памяти", "Жёсткий диск", "Блок питания"],
-        },
-        {
-            "subject": "Серверные стойки дата-центра", "file": "Wikimedia Foundation Servers-8055 14.jpg",
-            "reference_title": "Дата-центр", "reference_url": "https://ru.wikipedia.org/wiki/Дата-центр",
-            "prompt": "Что изображено на фотографии?",
-            "explanation": "Серверные стойки в дата-центре Wikimedia Foundation.",
-            "options": ["Дата-центр", "Офис open space", "Научная лаборатория", "Склад"],
-        },
-        {
-            "subject": "QR-код", "file": "Qr Code Free.png",
-            "reference_title": "QR-код", "reference_url": "https://ru.wikipedia.org/wiki/QR-код",
-            "prompt": "Что изображено на картинке?",
-            "explanation": "QR-код кодирует ссылку или текст и считывается камерой.",
-            "options": ["QR-код", "Штрихкод", "Почтовая марка", "Печатная плата"],
-        },
-    ],
-    "space": [
-        {
-            "subject": "Сатурн и его кольца", "file": "Saturn during Equinox.jpg",
-            "reference_title": "Сатурн", "reference_url": "https://ru.wikipedia.org/wiki/Сатурн",
-            "prompt": "Какая планета изображена на фотографии?",
-            "explanation": "На снимке — Сатурн с системой колец, полученный аппаратом Cassini.",
-            "options": ["Сатурн", "Юпитер", "Марс", "Венера"],
-        },
-        {
-            "subject": "Полная Луна", "file": "FullMoon2010.jpg",
-            "reference_title": "Луна", "reference_url": "https://ru.wikipedia.org/wiki/Луна",
-            "prompt": "Какой объект изображён на фотографии?",
-            "explanation": "На фото — полная Луна, единственный естественный спутник Земли.",
-            "options": ["Луна", "Фобос", "Европа", "Титан"],
-        },
-        {
-            "subject": "Млечный Путь", "file": "ESO-VLT-Laser-phot-33a-07.jpg",
-            "reference_title": "Млечный Путь", "reference_url": "https://ru.wikipedia.org/wiki/Млечный_Путь",
-            "prompt": "Что изображено на фотографии?",
-            "explanation": "На снимке ESO видна полоса Млечного Пути над обсерваторией.",
-            "options": ["Млечный Путь", "Полярное сияние", "Солнечное затмение", "Комета"],
-        },
-        {
-            "subject": "Солнце в ультрафиолете", "file": "The Sun by the Atmospheric Imaging Assembly of NASA's Solar Dynamics Observatory - 20100819.jpg",
-            "reference_title": "Солнце", "reference_url": "https://ru.wikipedia.org/wiki/Солнце",
-            "prompt": "Какая звезда изображена на фотографии?",
-            "explanation": "Снимок Солнца в ультрафиолете, полученный обсерваторией SDO.",
-            "options": ["Солнце", "Сириус", "Проксима Центавра", "Полярная звезда"],
-        },
-        {
-            "subject": "Земля с Apollo 17", "file": "The Earth seen from Apollo 17.jpg",
-            "reference_title": "Земля", "reference_url": "https://ru.wikipedia.org/wiki/Земля",
-            "prompt": "Какая планета изображена на фотографии?",
-            "explanation": "«Голубой мрамор» — снимок Земли, сделанный экипажем Apollo 17.",
-            "options": ["Земля", "Марс", "Венера", "Нептун"],
-        },
-    ],
-    "cinema": [
-        {
-            "subject": "Кинохлопушка", "file": "Clapperboard, O2 film, September 2008.jpg",
-            "reference_title": "Хлопушка (кинематограф)", "reference_url": "https://ru.wikipedia.org/wiki/Хлопушка_(кинематограф)",
-            "prompt": "Какой предмет изображён на фотографии?",
-            "explanation": "Хлопушка синхронизирует сцену и номер дубля при съёмке.",
-            "options": ["Хлопушка", "Монтажный стол", "Микрофон", "Софит"],
-        },
-        {
-            "subject": "Рулон киноплёнки", "file": "Film reel.jpg",
-            "reference_title": "Киноплёнка", "reference_url": "https://ru.wikipedia.org/wiki/Киноплёнка",
-            "prompt": "Что изображено на фотографии?",
-            "explanation": "На фото — рулон киноплёнки, использовавшейся в плёночном кино.",
-            "options": ["Киноплёнка", "Магнитная лента", "Грампластинка", "Флеш-карта"],
-        },
-        {
-            "subject": "16-мм киносъёмочная камера", "file": "16 mm Film camera.JPG",
-            "reference_title": "Киносъёмочный аппарат", "reference_url": "https://ru.wikipedia.org/wiki/Киносъёмочный_аппарат",
-            "prompt": "Какой аппарат изображён на фотографии?",
-            "explanation": "На фото — 16-мм киносъёмочная камера.",
-            "options": ["Киносъёмочная камера", "Фотоаппарат", "Кинопроектор", "Сканер"],
-        },
-        {
-            "subject": "Зрительный зал кинотеатра", "file": "Lichtburg-Essen-Kinosaal-2025.jpg",
-            "reference_title": "Кинотеатр", "reference_url": "https://ru.wikipedia.org/wiki/Кинотеатр",
-            "prompt": "Что изображено на фотографии?",
-            "explanation": "Зрительный зал кинотеатра Lichtburg в Эссене.",
-            "options": ["Кинозал", "Театральная сцена", "Концертный зал", "Стадион"],
-        },
-        {
-            "subject": "Попкорн", "file": "Popcorn in a bowl.jpg",
-            "reference_title": "Попкорн", "reference_url": "https://ru.wikipedia.org/wiki/Попкорн",
-            "prompt": "Какой кинотеатральный атрибут изображён?",
-            "explanation": "Попкорн — традиционный снек для просмотра кино.",
-            "options": ["Попкорн", "Чипсы", "Кукурузные хлопья", "Семечки"],
-        },
-    ],
-    "psychology": [
-        {
-            "subject": "Головной мозг человека", "file": "Human brain.jpg",
-            "reference_title": "Головной мозг", "reference_url": "https://ru.wikipedia.org/wiki/Головной_мозг",
-            "prompt": "Какой орган изображён на фотографии?",
-            "explanation": "На фото — головной мозг человека.",
-            "options": ["Головной мозг", "Сердце", "Печень", "Лёгкие"],
-        },
-        {
-            "subject": "Схема нейрона", "file": "Neuron.svg",
-            "reference_title": "Нейрон", "reference_url": "https://ru.wikipedia.org/wiki/Нейрон",
-            "prompt": "Что изображено на схеме?",
-            "explanation": "Нейрон — клетка нервной системы, передающая сигналы.",
-            "options": ["Нейрон", "Кровеносный сосуд", "Мышечное волокно", "Костная ткань"],
-        },
-        {
-            "subject": "МРТ головного мозга", "file": "MRI head side.jpg",
-            "reference_title": "Магнитно-резонансная томография", "reference_url": "https://ru.wikipedia.org/wiki/Магнитно-резонансная_томография",
-            "prompt": "Какое исследование показывает снимок?",
-            "explanation": "На снимке — МРТ головы в боковой проекции.",
-            "options": ["МРТ головного мозга", "Рентген грудной клетки", "УЗИ сердца", "ЭКГ"],
-        },
-        {
-            "subject": "Схема синапса", "file": "Synapse diagram.png",
-            "reference_title": "Синапс", "reference_url": "https://ru.wikipedia.org/wiki/Синапс",
-            "prompt": "Что изображено на схеме?",
-            "explanation": "Синапс — место передачи сигнала между нейронами.",
-            "options": ["Синапс", "Рефлекторная дуга", "ДНК", "Клеточная мембрана"],
-        },
-        {
-            "subject": "ЭЭГ-шапочка с электродами", "file": "EEG Recording Cap.jpg",
-            "reference_title": "Электроэнцефалография", "reference_url": "https://ru.wikipedia.org/wiki/Электроэнцефалография",
-            "prompt": "Какой метод регистрации активности мозга показан?",
-            "explanation": "ЭЭГ регистрирует электрическую активность мозга с помощью электродов.",
-            "options": ["ЭЭГ", "МРТ", "УЗИ", "Рентген"],
-        },
-    ],
-    "history": [
-        {
-            "subject": "Пирамиды Гизы", "file": "Great Pyramid of Giza - 20080716a.jpg",
-            "reference_title": "Пирамиды Гизы", "reference_url": "https://ru.wikipedia.org/wiki/Пирамиды_Гизы",
-            "prompt": "Какие сооружения изображены на фотографии?",
-            "explanation": "Пирамиды Гизы — древнеегипетские усыпальницы фараонов.",
-            "options": ["Пирамиды Гизы", "Зиккурат Ура", "Стоунхендж", "Колизей"],
-        },
-        {
-            "subject": "Колизей", "file": "Colosseum in Rome, Italy - April 2007.jpg",
-            "reference_title": "Колизей", "reference_url": "https://ru.wikipedia.org/wiki/Колизей",
-            "prompt": "Какой древний памятник изображён?",
-            "explanation": "Колизей — амфитеатр в Риме, открытый в 80 году н. э.",
-            "options": ["Колизей", "Парфенон", "Пантеон", "Акрополь"],
-        },
-        {
-            "subject": "Петра", "file": "Petra Jordan BW 21.JPG",
-            "reference_title": "Петра", "reference_url": "https://ru.wikipedia.org/wiki/Петра",
-            "prompt": "Какой древний город изображён?",
-            "explanation": "Петра — древний город в Иордании, высеченный в скалах.",
-            "options": ["Петра", "Пальмира", "Баальбек", "Эфес"],
-        },
-        {
-            "subject": "Мачу-Пикчу", "file": "Machu Picchu, Peru.jpg",
-            "reference_title": "Мачу-Пикчу", "reference_url": "https://ru.wikipedia.org/wiki/Мачу-Пикчу",
-            "prompt": "Какой памятник изображён?",
-            "explanation": "Мачу-Пикчу — город инков в Перу.",
-            "options": ["Мачу-Пикчу", "Тикаль", "Чичен-Ица", "Теотиуакан"],
-        },
-        {
-            "subject": "Терракотовая армия", "file": "Terracotta Army.jpg",
-            "reference_title": "Терракотовая армия", "reference_url": "https://ru.wikipedia.org/wiki/Терракотовая_армия",
-            "prompt": "Что изображено на фотографии?",
-            "explanation": "Терракотовая армия — погребальные статуи в гробнице Цинь Шихуанди.",
-            "options": ["Терракотовая армия", "Римские легионеры", "Глиняная посуда", "Скульптуры Ангкор-Вата"],
-        },
-    ],
-}
+TOPIC_SLUGS = list(CATEGORY_META)
+TOPICS_CACHE_TTL = 600
+_topics_cache: dict = {"at": None, "data": None}
 
 
-def _media_url(filename: str) -> str:
-    return f"https://commons.wikimedia.org/wiki/Special:FilePath/{quote(filename)}?width=1200"
+# ---------------------------------------------------------------------------
+# Public sources and popularity
 
 
-def _media_page(filename: str) -> str:
-    return f"https://commons.wikimedia.org/wiki/File:{quote(filename.replace(' ', '_'))}"
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
-def _topic_meta(slug: str):
-    return next(topic for topic in TOPICS if topic[0] == slug)
+def _date_range() -> tuple[date, date]:
+    end = _now().date() - timedelta(days=1)
+    return end - timedelta(days=6), end
 
 
-def _ensure_static_sources(db: Session, topic: FactoryTopic) -> dict[str, FactorySource]:
-    """Create/find the Wikipedia and Wikimedia Commons rows used by questions."""
-    slug, title, _, _, wiki_url = _topic_meta(topic.slug)
-    specs = [(wiki_url, f"Справочная статья: {title}", "Wikipedia",
-              "Обзорная статья по теме; проверяемая точка входа для фактчекинга.", "reference")]
-    for riddle in IMAGE_RIDDLES.get(slug, []):
-        specs.append((riddle["reference_url"], f"Справочная статья: {riddle['reference_title']}",
-                      "Wikipedia", "Статья, подтверждающая факт из вопроса.", "reference"))
-        specs.append((_media_page(riddle["file"]), f"Изображение: {riddle['subject']}",
-                      "Wikimedia Commons", "Файл изображения; автор и лицензия указаны на странице файла.", "media"))
-    existing = {source.url: source for source in db.scalars(
-        select(FactorySource).where(FactorySource.topic_id == topic.id)).all()}
-    for url, source_title, publisher, excerpt, source_type in specs:
-        if url not in existing:
-            source = FactorySource(topic_id=topic.id, title=source_title, url=url,
-                                   publisher=publisher, excerpt=excerpt, source_type=source_type)
-            db.add(source)
-            db.flush()
-            existing[url] = source
-    return existing
+def _pageviews_url(article: str) -> str:
+    return (
+        "https://pageviews.wmcloud.org/?project=ru.wikipedia.org"
+        f"&pages={quote(article.replace(' ', '_'))}&range=last-week"
+    )
 
 
-def _hn_search(query: str):
-    url = f"https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=6&query={quote(query)}"
-    req = Request(url, headers={"User-Agent": "QuizForgePrototype/1.0"})
-    with urlopen(req, timeout=3) as response:
-        data = json.loads(response.read().decode("utf-8"))
-    return data.get("nbHits", 0), data.get("hits", [])
+def _wiki_pageviews(article: str) -> tuple[int, date, date]:
+    """Return seven-day user pageviews for one Russian Wikipedia article."""
+    start, end = _date_range()
+    encoded = quote(article.replace(" ", "_"), safe="")
+    url = (
+        "https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/"
+        f"ru.wikipedia/all-access/user/{encoded}/daily/"
+        f"{start:%Y%m%d}/{end:%Y%m%d}"
+    )
+    request = Request(
+        url,
+        headers={"User-Agent": "QuizForgePrototype/1.0 (educational local project)"},
+    )
+    with urlopen(request, timeout=8) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    views = sum(int(item.get("views", 0)) for item in payload.get("items", []))
+    return views, start, end
 
 
-def refresh_topics(db: Session):
-    seed_demo_data(db)
-    # Keep catalog visibility in sync with the editorial state, including rows
-    # created by older versions where generated drafts were published at once.
-    draft_ids = select(QuizEditorial.quiz_id).where(QuizEditorial.status != "ready")
-    db.execute(update(Quiz).where(Quiz.id.in_(draft_ids)).values(is_published=False))
-    # Release the SQLite write lock before slow external HTTP calls below.
-    # Otherwise a concurrent /topics request can fail with "database is locked".
-    db.commit()
-    results = []
-    for slug, title, category_name, query, wiki_url in TOPICS:
-        try:
-            count, hits = _hn_search(query)
-            mode = "live"
-            reason = f"{count:,} совпадающих историй по запросу «{query}» в поисковом индексе Hacker News Algolia; это текущее число совпадений, не просмотры и не метрика за период."
-        except Exception:
-            count, hits, mode = 0, [], "demo"
-            reason = "Демо-режим: внешний индекс сейчас недоступен. Популярность не выдаётся за live-метрику; откройте источники для проверки."
-        topic = db.scalar(select(FactoryTopic).where(FactoryTopic.slug == slug))
+def _ensure_source(
+    db: Session,
+    topic: FactoryTopic,
+    url: str,
+    title: str,
+    publisher: str,
+    excerpt: str,
+    source_type: str,
+) -> FactorySource:
+    source = db.scalar(
+        select(FactorySource).where(
+            FactorySource.topic_id == topic.id,
+            FactorySource.url == url,
+        )
+    )
+    if source is None:
+        source = FactorySource(
+            topic_id=topic.id,
+            url=url,
+            title=title,
+            publisher=publisher,
+            excerpt=excerpt,
+            source_type=source_type,
+        )
+        db.add(source)
+        db.flush()
+    else:
+        source.title = title
+        source.publisher = publisher
+        source.excerpt = excerpt
+        source.source_type = source_type
+    return source
+
+
+def _ensure_static_sources(
+    db: Session, topic: FactoryTopic
+) -> dict[str, FactorySource]:
+    meta = CATEGORY_META[topic.slug]
+    overview_url = (
+        "https://ru.wikipedia.org/wiki/"
+        + quote(meta["wiki_title"].replace(" ", "_"), safe="")
+    )
+    sources = {
+        overview_url: _ensure_source(
+            db,
+            topic,
+            overview_url,
+            f"Справочная статья: {meta['wiki_title']}",
+            "Wikipedia",
+            "Обзорная статья по теме; проверяемая точка входа для фактчекинга.",
+            "reference",
+        )
+    }
+    if topic.source_mode == "live":
+        url = _pageviews_url(meta["wiki_title"])
+        sources[url] = _ensure_source(
+            db,
+            topic,
+            url,
+            f"Просмотры статьи «{meta['wiki_title']}»",
+            "Wikimedia Pageviews",
+            topic.popularity_reason,
+            "trend_index",
+        )
+    for riddle in IMAGE_RIDDLES.get(topic.slug, []):
+        sources[riddle["reference_url"]] = _ensure_source(
+            db,
+            topic,
+            riddle["reference_url"],
+            f"Wikipedia: {riddle['reference_title']}",
+            "Wikipedia",
+            f"Статья, подтверждающая факт визуального вопроса: {riddle['subject']}.",
+            "reference",
+        )
+        page = media_page(riddle["file"])
+        sources[page] = _ensure_source(
+            db,
+            topic,
+            page,
+            f"Изображение: {riddle['subject']}",
+            "Wikimedia Commons",
+            f"Файл изображения. {riddle['attribution']}.",
+            "media",
+        )
+    return sources
+
+
+def _ensure_fact_source(
+    db: Session, topic: FactoryTopic, fact: dict
+) -> FactorySource:
+    source = fact["source"]
+    return _ensure_source(
+        db,
+        topic,
+        source["url"],
+        f"Wikipedia: {source['title']}",
+        "Wikipedia",
+        source["quote"],
+        "reference",
+    )
+
+
+def _ensure_topics(db: Session) -> list[FactoryTopic]:
+    topics = {topic.slug: topic for topic in db.scalars(select(FactoryTopic)).all()}
+    for slug, meta in CATEGORY_META.items():
+        topic = topics.get(slug)
         if topic is None:
-            topic = FactoryTopic(slug=slug, title=title)
+            topic = FactoryTopic(
+                slug=slug,
+                title=meta["title"],
+                popularity=0,
+                popularity_reason=(
+                    "Популярность ещё не загружена. Нажмите «Обновить темы», "
+                    "чтобы получить реальные просмотры Wikimedia Pageviews."
+                ),
+                source_mode="demo",
+            )
             db.add(topic)
             db.flush()
-        topic.popularity = min(int(count), 999999)
-        topic.popularity_reason = reason
-        topic.source_mode = mode
-        topic.updated_at = datetime.now(timezone.utc)
-        # Keep source rows already referenced by generated questions; upsert by URL.
-        known = set(_ensure_static_sources(db, topic))
-        if mode == "live":
-            index_url = f"https://hn.algolia.com/?q={quote(query)}"
-            if index_url not in known:
-                db.add(FactorySource(topic_id=topic.id, title=f"Поисковый индекс Hacker News: {title}",
-                    url=index_url, publisher="Hacker News · Algolia", excerpt=reason, source_type="trend_index"))
-                known.add(index_url)
-            for hit in hits:
-                href = hit.get("url") or (f"https://news.ycombinator.com/item?id={hit.get('objectID')}" if hit.get("objectID") else "")
-                if href and href not in known:
-                    db.add(FactorySource(topic_id=topic.id, title=(hit.get("title") or "Публикация Hacker News")[:290],
-                        url=href, publisher="Hacker News", excerpt=f"{hit.get('points', 0)} баллов · {hit.get('num_comments', 0)} комментариев", source_type="trend"))
-                    known.add(href)
-        results.append(topic)
+            topics[slug] = topic
+        else:
+            topic.title = meta["title"]
+    return [topics[slug] for slug in TOPIC_SLUGS]
+
+
+def refresh_topics(db: Session) -> list[FactoryTopic]:
+    """Fetch pageviews in parallel and update topics with short transactions."""
+    topics = {topic.slug: topic for topic in _ensure_topics(db)}
     db.commit()
-    return results
+
+    fetched: dict[str, tuple[int, date, date] | None] = {}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = {
+            pool.submit(_wiki_pageviews, CATEGORY_META[slug]["wiki_title"]): slug
+            for slug in TOPIC_SLUGS
+        }
+        for future in as_completed(futures):
+            slug = futures[future]
+            try:
+                fetched[slug] = future.result()
+            except Exception:
+                fetched[slug] = None
+
+    # Remove legacy Hacker News rows from older versions of the prototype.
+    legacy_ids = [
+        source.id
+        for source in db.scalars(
+            select(FactorySource).where(FactorySource.publisher.like("Hacker News%"))
+        ).all()
+    ]
+    if legacy_ids:
+        db.query(QuestionSource).filter(
+            QuestionSource.source_id.in_(legacy_ids)
+        ).delete(synchronize_session=False)
+        db.query(FactorySource).filter(
+            FactorySource.id.in_(legacy_ids)
+        ).delete(synchronize_session=False)
+
+    for slug in TOPIC_SLUGS:
+        topic = topics[slug]
+        meta = CATEGORY_META[slug]
+        data = fetched.get(slug)
+        if data is None:
+            topic.popularity = 0
+            topic.source_mode = "demo"
+            topic.popularity_reason = (
+                "Демо-режим: Wikimedia Pageviews сейчас недоступен. "
+                "Число просмотров не подменяется фиктивным значением; "
+                "повторите обновление позже или откройте источники."
+            )
+        else:
+            views, start, end = data
+            topic.popularity = views
+            topic.source_mode = "live"
+            topic.popularity_reason = (
+                f"{views:,} просмотров статьи «{meta['wiki_title']}» "
+                f"в русской Википедии за 7 дней ({start:%d.%m.%Y}–{end:%d.%m.%Y}). "
+                "Это реальные просмотры Pageviews API, а не число совпадений в поиске."
+            ).replace(",", " ")
+        topic.updated_at = _now()
+        _ensure_static_sources(db, topic)
+
+    db.commit()
+    _topics_cache.update(at=None, data=None)
+    return sorted(topics.values(), key=lambda topic: (-topic.popularity, topic.id))
+
+
+def _topic_payload(topic: FactoryTopic) -> dict:
+    return {
+        "id": topic.id,
+        "slug": topic.slug,
+        "title": topic.title,
+        "popularity": topic.popularity,
+        "popularity_reason": topic.popularity_reason,
+        "source_mode": topic.source_mode,
+        "metric_label": "Wikimedia Pageviews",
+        "updated_at": topic.updated_at.isoformat(),
+    }
 
 
 @router.get("/topics")
 def list_topics(db: Session = Depends(get_db)):
+    """Read topics from SQLite. Network refresh is an explicit POST /refresh."""
+    now = _now()
+    cached_at = _topics_cache.get("at")
+    if _topics_cache.get("data") is not None and cached_at is not None:
+        if (now - cached_at).total_seconds() < TOPICS_CACHE_TTL:
+            return _topics_cache["data"]
+    _ensure_topics(db)
+    db.commit()
+    topics = db.scalars(
+        select(FactoryTopic).order_by(
+            FactoryTopic.popularity.desc(), FactoryTopic.id
+        )
+    ).all()
+    data = [_topic_payload(topic) for topic in topics]
+    _topics_cache.update(at=now, data=data)
+    return data
+
+
+@router.post("/refresh")
+def refresh(db: Session = Depends(get_db)):
     topics = refresh_topics(db)
-    return [{"id": t.id, "slug": t.slug, "title": t.title, "popularity": t.popularity,
-             "popularity_reason": t.popularity_reason, "source_mode": t.source_mode,
-             "updated_at": t.updated_at.isoformat()} for t in topics]
+    return {
+        "updated": len(topics),
+        "topics": [_topic_payload(topic) for topic in topics],
+    }
 
 
 @router.get("/topics/{topic_id}/sources")
 def topic_sources(topic_id: int, db: Session = Depends(get_db)):
     topic = db.get(FactoryTopic, topic_id)
-    if not topic: raise HTTPException(404, "Тема не найдена")
-    sources = db.scalars(select(FactorySource).where(FactorySource.topic_id == topic_id).order_by(FactorySource.id)).all()
-    return [{"id": s.id, "title": s.title, "url": s.url, "publisher": s.publisher,
-             "excerpt": s.excerpt, "type": s.source_type} for s in sources]
+    if not topic:
+        raise HTTPException(404, "Тема не найдена")
+    sources = db.scalars(
+        select(FactorySource)
+        .where(FactorySource.topic_id == topic_id)
+        .order_by(FactorySource.id)
+    ).all()
+    return [
+        {
+            "id": source.id,
+            "title": source.title,
+            "url": source.url,
+            "publisher": source.publisher,
+            "excerpt": source.excerpt,
+            "type": source.source_type,
+        }
+        for source in sources
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Generation
 
 
 class GeneratePayload(BaseModel):
     topic_id: int
 
 
+def _add_question(
+    db: Session,
+    quiz: Quiz,
+    *,
+    prompt: str,
+    explanation: str,
+    difficulty: int,
+    options: list[tuple[str, bool]],
+    mechanic: str,
+    source: FactorySource,
+    quote: str,
+    image_url: str | None = None,
+    image_attribution: str | None = None,
+) -> Question:
+    question = Question(
+        quiz_id=quiz.id,
+        prompt=prompt,
+        explanation=explanation,
+        difficulty=difficulty,
+    )
+    db.add(question)
+    db.flush()
+    db.add(
+        QuestionEditorial(
+            question_id=question.id,
+            mechanic=mechanic,
+            image_url=image_url,
+            image_attribution=image_attribution,
+            verified=False,
+            edited=False,
+        )
+    )
+    for text, is_correct in options:
+        db.add(
+            AnswerOption(
+                question_id=question.id,
+                text=text,
+                is_correct=is_correct,
+            )
+        )
+    db.add(
+        QuestionSource(
+            question_id=question.id,
+            source_id=source.id,
+            quote=quote,
+        )
+    )
+    return question
+
+
 @router.post("/generate")
 def generate(payload: GeneratePayload, db: Session = Depends(get_db)):
     topic = db.get(FactoryTopic, payload.topic_id)
-    if not topic: raise HTTPException(404, "Тема не найдена. Обновите список тем.")
-    seed_demo_data(db)
-    mapping = {slug: cat for slug, _, cat, *_ in TOPICS}
-    category = db.scalar(select(Category).where(Category.name == mapping[topic.slug]))
-    if not category: raise HTTPException(422, "Для темы пока нет проверенной базы вопросов")
-    # Static sources: overview article, per-riddle reference articles and the
-    # Wikimedia Commons file pages. Trend links only explain popularity.
+    if not topic:
+        raise HTTPException(404, "Тема не найдена. Обновите список тем.")
+    if topic.slug not in CATEGORY_META or topic.slug not in FACT_BANK:
+        raise HTTPException(422, "Для этой темы нет проверенного банка фактов")
+
+    meta = CATEGORY_META[topic.slug]
+    category = db.scalar(select(Category).where(Category.name == meta["category"]))
+    if category is None:
+        category = Category(
+            name=meta["category"],
+            description=meta["description"],
+        )
+        db.add(category)
+        db.flush()
+
     sources = _ensure_static_sources(db, topic)
-    _, _, _, _, wiki_url = _topic_meta(topic.slug)
-    source_ids = [sources[wiki_url].id]
-    riddles = IMAGE_RIDDLES.get(topic.slug, [])
-    if len(riddles) < 5:
-        raise HTTPException(422, "Для темы не хватает изображений для механики «Угадай по картинке»")
-    base_quiz = db.scalar(select(Quiz).where(Quiz.category_id == category.id).order_by(Quiz.id))
-    if not base_quiz: raise HTTPException(422, "Для темы пока нет проверенной базы вопросов")
-    base_questions = db.scalars(select(Question).where(Question.quiz_id == base_quiz.id).options(selectinload(Question.options)).order_by(Question.id)).all()
-    if len(base_questions) < 5: raise HTTPException(422, "Недостаточно проверенных фактов в локальном наборе")
-    # Generation is idempotent: a second click returns the existing five drafts.
-    existing = db.execute(select(Quiz, QuizEditorial).join(QuizEditorial, Quiz.id == QuizEditorial.quiz_id)
-        .where(QuizEditorial.topic_id == topic.id).order_by(Quiz.id)).all()
-    if len(existing) >= 5:
-        return {"created": [{"id": q.id, "title": q.title, "mechanic": meta.mechanic, "status": meta.status,
-                            "question_count": db.query(Question).filter(Question.quiz_id == q.id).count()}
-                           for q, meta in existing], "count": len(existing),
-                "message": "Для этой темы опросники уже созданы. Повторная генерация не создала дубликаты."}
-    titles = ["Разминка · базовые факты", "Угадай по изображению", "Экспертный раунд", "Блиц · пять вопросов", "Факт-чек"]
-    mechanics = ["choice", "image_guess", "choice", "choice", "choice"]
-    created = []
-    for idx, title in enumerate(titles):
-        quiz = Quiz(category_id=category.id, title=f"{topic.title}: {title}",
-                    description="Сгенерировано QuizForge из материалов выбранной темы. Перед публикацией проверьте каждый факт и источник.", is_published=False)
-        db.add(quiz); db.flush()
-        db.add(QuizEditorial(quiz_id=quiz.id, topic_id=topic.id, mechanic=mechanics[idx], status="draft",
-            generation_note="Шаблонная генерация из локального факт-набора. Черновик не публикуется, пока редактор не проверит все вопросы."))
-        if mechanics[idx] == "image_guess":
+    existing = db.execute(
+        select(Quiz, QuizEditorial)
+        .join(QuizEditorial, Quiz.id == QuizEditorial.quiz_id)
+        .where(QuizEditorial.topic_id == topic.id)
+        .order_by(Quiz.id)
+    ).all()
+    existing_titles = {
+        quiz.title.split(": ", 1)[-1]
+        for quiz, _ in existing
+    }
+    created: list[Quiz] = []
+
+    for format_spec in QUIZ_FORMATS:
+        label = format_spec["label"]
+        if label in existing_titles:
+            continue
+        quiz = Quiz(
+            category_id=category.id,
+            title=f"{topic.title}: {label}",
+            description=(
+                "Сгенерировано QuizForge из проверяемого банка фактов. "
+                "Перед публикацией редактор подтверждает каждый вопрос и источник."
+            ),
+            is_published=False,
+        )
+        db.add(quiz)
+        db.flush()
+        db.add(
+            QuizEditorial(
+                quiz_id=quiz.id,
+                topic_id=topic.id,
+                mechanic=format_spec["mechanic"],
+                status="draft",
+                generation_note=format_spec["note"],
+                time_limit_seconds=format_spec["time_limit_seconds"],
+            )
+        )
+
+        if format_spec["group"] == "image":
+            riddles = IMAGE_RIDDLES.get(topic.slug, [])
+            if len(riddles) < 5:
+                raise HTTPException(
+                    422,
+                    "Для темы не хватает изображений для механики «Угадай по картинке»",
+                )
             for riddle in riddles[:5]:
-                q = Question(quiz_id=quiz.id, prompt=riddle["prompt"],
-                             explanation=riddle["explanation"], difficulty=2)
-                db.add(q); db.flush()
-                db.add(QuestionEditorial(question_id=q.id, mechanic="image_guess",
-                                         image_url=_media_url(riddle["file"]), verified=False, edited=False))
-                for option_index, text in enumerate(riddle["options"]):
-                    db.add(AnswerOption(question_id=q.id, text=text,
-                                        is_correct=option_index == riddle.get("correct", 0)))
-                db.add(QuestionSource(question_id=q.id,
-                                      source_id=sources[riddle["reference_url"]].id))
-                db.add(QuestionSource(question_id=q.id,
-                                      source_id=sources[_media_page(riddle["file"])].id))
+                question = _add_question(
+                    db,
+                    quiz,
+                    prompt=riddle["prompt"],
+                    explanation=riddle["explanation"],
+                    difficulty=riddle.get("difficulty", 2),
+                    options=[
+                        (text, index == 0)
+                        for index, text in enumerate(riddle["options"])
+                    ],
+                    mechanic="image_guess",
+                    source=sources[riddle["reference_url"]],
+                    quote=(
+                        f"{riddle['subject']}. {riddle['explanation']} "
+                        f"Источник медиа: {riddle['attribution']}."
+                    ),
+                    image_url=media_url(riddle["file"]),
+                    image_attribution=attribution(riddle["file"]),
+                )
+                media_source = sources[media_page(riddle["file"])]
+                db.add(
+                    QuestionSource(
+                        question_id=question.id,
+                        source_id=media_source.id,
+                        quote=riddle["attribution"],
+                    )
+                )
         else:
-            # Four choice formats use different subsets/ordering of the local
-            # fact bank, so the five generated quizzes are not identical.
-            start = (idx * 2) % len(base_questions)
-            selected = [base_questions[(start + j) % len(base_questions)] for j in range(5)]
-            for original in selected:
-                q = Question(quiz_id=quiz.id, prompt=original.prompt, explanation=original.explanation,
-                             difficulty=max(1, min(5, original.difficulty + (1 if idx == 2 else 0))))
-                db.add(q); db.flush()
-                db.add(QuestionEditorial(question_id=q.id, mechanic="choice",
-                                         image_url=None, verified=False, edited=False))
-                for opt in original.options:
-                    db.add(AnswerOption(question_id=q.id, text=opt.text, is_correct=opt.is_correct))
-                for sid in source_ids:
-                    db.add(QuestionSource(question_id=q.id, source_id=sid))
-        created.append({"id": quiz.id, "title": quiz.title, "mechanic": mechanics[idx], "status": "draft", "question_count": 5})
+            facts = FACT_BANK[topic.slug][format_spec["group"]]
+            if len(facts) < 5:
+                raise HTTPException(422, "В банке фактов недостаточно вопросов")
+            for fact in facts[:5]:
+                source = _ensure_fact_source(db, topic, fact)
+                _add_question(
+                    db,
+                    quiz,
+                    prompt=fact["prompt"],
+                    explanation=fact["explanation"],
+                    difficulty=fact["difficulty"],
+                    options=fact["options"],
+                    mechanic=format_spec["mechanic"],
+                    source=source,
+                    quote=fact["source"]["quote"],
+                )
+        created.append(quiz)
+
     db.commit()
-    return {"created": created, "count": len(created), "message": "Создано 5 черновиков. Факты требуют проверки редактором."}
+
+    rows = db.execute(
+        select(Quiz, QuizEditorial)
+        .join(QuizEditorial, Quiz.id == QuizEditorial.quiz_id)
+        .where(QuizEditorial.topic_id == topic.id)
+        .order_by(Quiz.id)
+    ).all()
+    return {
+        "created": [
+            {
+                "id": quiz.id,
+                "title": quiz.title,
+                "mechanic": editorial.mechanic,
+                "status": editorial.status,
+                "question_count": db.query(Question)
+                .filter(Question.quiz_id == quiz.id)
+                .count(),
+            }
+            for quiz, editorial in rows
+        ],
+        "count": len(rows),
+        "message": (
+            "Создано пять черновиков без пересечений по фактам. "
+            "Каждый вопрос нужно подтвердить в редакторе."
+            if created
+            else "Для этой темы опросники уже созданы. Повторная генерация не создаёт дубликаты."
+        ),
+    }
 
 
 @router.get("/topics/{topic_id}/quizzes")
 def topic_quizzes(topic_id: int, db: Session = Depends(get_db)):
     topic = db.get(FactoryTopic, topic_id)
-    if not topic: raise HTTPException(404, "Тема не найдена")
-    rows = db.execute(select(Quiz, QuizEditorial).join(QuizEditorial, Quiz.id == QuizEditorial.quiz_id).where(QuizEditorial.topic_id == topic_id).order_by(Quiz.id)).all()
-    return [{"id": q.id, "title": q.title, "status": meta.status, "mechanic": meta.mechanic, "question_count": db.query(Question).filter(Question.quiz_id == q.id).count()} for q, meta in rows]
+    if not topic:
+        raise HTTPException(404, "Тема не найдена")
+    rows = db.execute(
+        select(Quiz, QuizEditorial)
+        .join(QuizEditorial, Quiz.id == QuizEditorial.quiz_id)
+        .where(QuizEditorial.topic_id == topic_id)
+        .order_by(Quiz.id)
+    ).all()
+    return [
+        {
+            "id": quiz.id,
+            "title": quiz.title,
+            "status": editorial.status,
+            "mechanic": editorial.mechanic,
+            "time_limit_seconds": editorial.time_limit_seconds,
+            "question_count": db.query(Question)
+            .filter(Question.quiz_id == quiz.id)
+            .count(),
+        }
+        for quiz, editorial in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Editor and readiness
 
 
 @router.get("/quizzes/{quiz_id}")
 def get_editor_quiz(quiz_id: int, db: Session = Depends(get_db)):
-    quiz = db.scalar(select(Quiz).where(Quiz.id == quiz_id).options(selectinload(Quiz.questions).selectinload(Question.options)))
-    meta = db.get(QuizEditorial, quiz_id)
-    if not quiz or not meta: raise HTTPException(404, "Редакторский опросник не найден")
+    quiz = db.scalar(
+        select(Quiz)
+        .where(Quiz.id == quiz_id)
+        .options(selectinload(Quiz.questions).selectinload(Question.options))
+    )
+    editorial = db.get(QuizEditorial, quiz_id)
+    if not quiz or not editorial:
+        raise HTTPException(404, "Редакторский опросник не найден")
     questions = []
-    for q in quiz.questions:
-        editorial = db.get(QuestionEditorial, q.id)
-        links = db.scalars(select(QuestionSource).where(QuestionSource.question_id == q.id)).all()
+    for question in quiz.questions:
+        question_editorial = db.get(QuestionEditorial, question.id)
+        links = db.scalars(
+            select(QuestionSource).where(
+                QuestionSource.question_id == question.id
+            )
+        ).all()
         sources = []
         for link in links:
-            src = db.get(FactorySource, link.source_id)
-            if src: sources.append({"id": src.id, "title": src.title, "url": src.url, "publisher": src.publisher})
-        questions.append({"id": q.id, "prompt": q.prompt, "explanation": q.explanation, "difficulty": q.difficulty,
-            "mechanic": editorial.mechanic if editorial else "choice", "image_url": editorial.image_url if editorial else None,
-            "verified": editorial.verified if editorial else False, "edited": editorial.edited if editorial else False,
-            "options": [{"id": o.id, "text": o.text, "is_correct": o.is_correct} for o in q.options], "sources": sources})
-    return {"id": quiz.id, "title": quiz.title, "description": quiz.description, "status": meta.status,
-            "mechanic": meta.mechanic, "generation_note": meta.generation_note, "questions": questions}
+            source = db.get(FactorySource, link.source_id)
+            if source:
+                sources.append(
+                    {
+                        "id": source.id,
+                        "title": source.title,
+                        "url": source.url,
+                        "publisher": source.publisher,
+                        "excerpt": source.excerpt,
+                        "type": source.source_type,
+                        "quote": link.quote,
+                    }
+                )
+        questions.append(
+            {
+                "id": question.id,
+                "prompt": question.prompt,
+                "explanation": question.explanation,
+                "difficulty": question.difficulty,
+                "mechanic": question_editorial.mechanic if question_editorial else "choice",
+                "image_url": question_editorial.image_url if question_editorial else None,
+                "image_attribution": question_editorial.image_attribution if question_editorial else None,
+                "verified": question_editorial.verified if question_editorial else False,
+                "edited": question_editorial.edited if question_editorial else False,
+                "options": [
+                    {"id": option.id, "text": option.text, "is_correct": option.is_correct}
+                    for option in question.options
+                ],
+                "sources": sources,
+            }
+        )
+    return {
+        "id": quiz.id,
+        "title": quiz.title,
+        "description": quiz.description,
+        "status": editorial.status,
+        "mechanic": editorial.mechanic,
+        "time_limit_seconds": editorial.time_limit_seconds,
+        "generation_note": editorial.generation_note,
+        "questions": questions,
+    }
 
 
 class EditQuestion(BaseModel):
@@ -436,57 +664,133 @@ class EditQuestion(BaseModel):
 
 
 @router.put("/questions/{question_id}")
-def edit_question(question_id: int, payload: EditQuestion, db: Session = Depends(get_db)):
-    q = db.scalar(select(Question).where(Question.id == question_id).options(selectinload(Question.options)))
-    if not q: raise HTTPException(404, "Вопрос не найден")
-    if payload.correct_index >= len(payload.options): raise HTTPException(422, "Индекс правильного ответа вне списка вариантов")
-    if len({x.strip().casefold() for x in payload.options}) != len(payload.options): raise HTTPException(422, "Варианты ответов должны отличаться")
-    q.prompt, q.explanation = payload.prompt.strip(), payload.explanation.strip()
-    # Update options in place: keeping their IDs preserves the history of
-    # answers selected before the edit, including attempts on other screens.
-    existing = sorted(q.options, key=lambda option: option.id)
-    target = [text.strip() for text in payload.options]
-    for index, text in enumerate(target):
+def edit_question(
+    question_id: int, payload: EditQuestion, db: Session = Depends(get_db)
+):
+    question = db.scalar(
+        select(Question)
+        .where(Question.id == question_id)
+        .options(selectinload(Question.options))
+    )
+    if not question:
+        raise HTTPException(404, "Вопрос не найден")
+    if payload.correct_index >= len(payload.options):
+        raise HTTPException(422, "Индекс правильного ответа вне списка вариантов")
+    cleaned = [text.strip() for text in payload.options]
+    if any(not text for text in cleaned):
+        raise HTTPException(422, "Варианты ответов не должны быть пустыми")
+    if len({text.casefold() for text in cleaned}) != len(cleaned):
+        raise HTTPException(422, "Варианты ответов должны отличаться")
+
+    existing = sorted(question.options, key=lambda option: option.id)
+    content_changed = (
+        question.prompt != payload.prompt.strip()
+        or (question.explanation or "") != payload.explanation.strip()
+        or [option.text for option in existing] != cleaned
+        or [option.is_correct for option in existing]
+        != [index == payload.correct_index for index in range(len(existing))]
+    )
+
+    question.prompt = payload.prompt.strip()
+    question.explanation = payload.explanation.strip()
+    for index, text in enumerate(cleaned):
         if index < len(existing):
             existing[index].text = text
             existing[index].is_correct = index == payload.correct_index
         else:
-            db.add(AnswerOption(question_id=q.id, text=text,
-                                is_correct=index == payload.correct_index))
-    for extra in existing[len(target):]:
+            db.add(
+                AnswerOption(
+                    question_id=question.id,
+                    text=text,
+                    is_correct=index == payload.correct_index,
+                )
+            )
+    for extra in existing[len(cleaned) :]:
         db.delete(extra)
-    meta = db.get(QuestionEditorial, q.id)
-    if meta is None: meta = QuestionEditorial(question_id=q.id); db.add(meta)
-    meta.edited, meta.verified = True, payload.verified
-    quiz_meta = db.get(QuizEditorial, q.quiz_id)
-    if quiz_meta: quiz_meta.status = "draft"
-    quiz = db.get(Quiz, q.quiz_id)
-    if quiz: quiz.is_published = False
+
+    meta = db.get(QuestionEditorial, question.id)
+    if meta is None:
+        meta = QuestionEditorial(question_id=question.id, mechanic="choice")
+        db.add(meta)
+    meta.edited = meta.edited or content_changed
+    # The editor must re-check a fact after any change. The frontend resets the
+    # checkbox; the server also refuses to keep an old confirmation silently.
+    meta.verified = bool(payload.verified)
+    quiz_meta = db.get(QuizEditorial, question.quiz_id)
+    if quiz_meta:
+        quiz_meta.status = "draft"
+    quiz = db.get(Quiz, question.quiz_id)
+    if quiz:
+        quiz.is_published = False
     db.commit()
-    return {"status": "saved", "question_id": q.id, "verified": meta.verified, "edited": meta.edited}
+    return {
+        "status": "saved",
+        "question_id": question.id,
+        "verified": meta.verified,
+        "edited": meta.edited,
+        "changed": content_changed,
+    }
 
 
 @router.post("/quizzes/{quiz_id}/ready")
 def mark_ready(quiz_id: int, db: Session = Depends(get_db)):
-    quiz = db.get(Quiz, quiz_id); meta = db.get(QuizEditorial, quiz_id)
-    if not quiz or not meta: raise HTTPException(404, "Опросник не найден")
-    questions = db.scalars(select(Question).where(Question.quiz_id == quiz_id)).all()
-    if len(questions) < 5: raise HTTPException(409, "В опроснике должно быть не менее пяти вопросов")
-    for q in questions:
-        ed = db.get(QuestionEditorial, q.id)
-        linked = db.scalar(select(QuestionSource.id).where(QuestionSource.question_id == q.id))
-        if not ed or not ed.verified: raise HTTPException(409, f"Вопрос №{q.id} ещё не подтверждён редактором")
-        if not linked: raise HTTPException(409, f"У вопроса №{q.id} нет источника")
-        if ed.mechanic == "image_guess":
-            if not ed.image_url:
-                raise HTTPException(409, f"У вопроса №{q.id} отсутствует изображение")
-            media_link = db.scalar(select(QuestionSource.id).join(FactorySource, FactorySource.id == QuestionSource.source_id)
-                .where(QuestionSource.question_id == q.id, FactorySource.source_type == "media"))
+    quiz = db.get(Quiz, quiz_id)
+    meta = db.get(QuizEditorial, quiz_id)
+    if not quiz or not meta:
+        raise HTTPException(404, "Опросник не найден")
+    questions = db.scalars(
+        select(Question).where(Question.quiz_id == quiz_id).order_by(Question.id)
+    ).all()
+    problems: list[str] = []
+    if len(questions) < 5:
+        problems.append(
+            f"В опроснике {len(questions)} вопрос(а/ов), нужно не менее пяти."
+        )
+    for index, question in enumerate(questions, start=1):
+        editorial = db.get(QuestionEditorial, question.id)
+        linked = db.scalar(
+            select(QuestionSource.id).where(
+                QuestionSource.question_id == question.id
+            )
+        )
+        if not editorial or not editorial.verified:
+            problems.append(
+                f"Вопрос {index} из {len(questions)}: факт ещё не подтверждён редактором."
+            )
+        if not linked:
+            problems.append(
+                f"Вопрос {index} из {len(questions)}: не привязан источник."
+            )
+        if editorial and editorial.mechanic == "image_guess":
+            if not editorial.image_url:
+                problems.append(
+                    f"Вопрос {index} из {len(questions)}: отсутствует изображение."
+                )
+            media_link = db.scalar(
+                select(QuestionSource.id)
+                .join(FactorySource, FactorySource.id == QuestionSource.source_id)
+                .where(
+                    QuestionSource.question_id == question.id,
+                    FactorySource.source_type == "media",
+                )
+            )
             if not media_link:
-                raise HTTPException(409, f"У изображения вопроса №{q.id} нет проверяемого источника медиа")
+                problems.append(
+                    f"Вопрос {index} из {len(questions)}: у изображения нет проверяемого источника медиа."
+                )
+    if problems:
+        raise HTTPException(
+            409,
+            detail={
+                "message": "Опросник пока нельзя опубликовать.",
+                "problems": problems,
+            },
+        )
     meta.status = "ready"
-    # A ready quiz is the only editorial state that is allowed in the public
-    # catalog; drafts stay hidden until every question is checked.
     quiz.is_published = True
     db.commit()
-    return {"status": "ready", "quiz_id": quiz_id, "verified_questions": len(questions)}
+    return {
+        "status": "ready",
+        "quiz_id": quiz_id,
+        "verified_questions": len(questions),
+    }

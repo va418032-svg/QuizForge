@@ -1,1 +1,6 @@
-export default{content:['./index.html','./src/**/*.{ts,tsx}'],theme:{extend:{}}}
+export default {
+  content: ['./index.html', './src/**/*.{ts,tsx}'],
+  theme: {
+    extend: {},
+  },
+};
